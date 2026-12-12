@@ -406,8 +406,18 @@ object SongOkDownloadManager {
         val number=song.sourceSongNumber ?: throw IOException("该条目没有新歌源编号，无法下载")
         val attemptStopped = AtomicBoolean(false)
         synchronized(job) { job.inFlight.clear() }
-        val userId = IgebaApiClient.userId()
-        var address = IgebaApiClient.address(number)
+        val downloadSession = IgebaAccount.session ?: throw IOException("请先登录 i歌霸账号，才能下载在线歌曲")
+        val userId = downloadSession.userId
+        var address = try {
+            IgebaApiClient.address(number, userId)
+        } catch (error: IgebaApiClient.HttpStatusException) {
+            if (error.statusCode != 403 || job.cancelled.get()) throw error
+            IgebaAccount.relogin(downloadSession)
+            if (job.cancelled.get()) throw IOException("下载已暂停")
+            check(IgebaAccount.session?.userId == userId) { "账号已变更，请重试下载" }
+            android.util.Log.i("SongOkDownload", "歌曲取址返回 403，已恢复当前账号登录并重试")
+            IgebaApiClient.address(number, userId)
+        }
         val addressLock = Any()
         var exclusive=false
         var mediaTotal: Long? = null
@@ -434,17 +444,18 @@ object SongOkDownloadManager {
                 .put("UserId", userId).put("Action", 1)
                 .put("SongNumbers", number).put("Orders", orders.joinToString(",")), true)
         }
-        val recovery = object {
-            var attempts = 0
-            fun recover(code: Int, detail: String): Boolean {
-                if (code != 403 || !detail.contains("expired", ignoreCase = true) || attempts >= 3) return false
-                attempts++
-                if (attempts == 1 || attempts == 3) notifyOrder()
+        val recovery = IgebaDownloadRecovery(
+            notifyOrder = { notifyOrder() },
+            refreshAddress = {
+                check(IgebaAccount.session?.userId == userId) { "账号已变更，请重试下载" }
+                address = IgebaApiClient.address(number, userId)
+            },
+            relogin = {
                 if (job.cancelled.get()) throw IOException("下载已暂停")
-                address = IgebaApiClient.address(number)
-                return true
-            }
-        }
+                IgebaAccount.relogin(downloadSession)
+                android.util.Log.i("SongOkDownload", "已恢复当前账号登录，重新获取歌曲地址")
+            },
+        )
         fun refresh(error: MediaHttpException) {
             if (job.cancelled.get()) throw IOException("下载已暂停")
             if (!recovery.recover(error.code, error.detail)) throw error

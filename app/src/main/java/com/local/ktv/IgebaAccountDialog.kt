@@ -16,6 +16,18 @@ import java.util.concurrent.Executors
 
 internal object IgebaAccountDialog {
     private val io = Executors.newSingleThreadExecutor()
+
+    /** 下载等在线功能的前置引导：先说明需要登录，并同时暴露登录与注册入口。 */
+    fun requireLogin(activity: Activity, changed: () -> Unit) {
+        AlertDialog.Builder(activity)
+            .setTitle("需登录账号才能下载")
+            .setMessage("在线歌曲需登录 i歌霸账号后才能获取下载地址。可登录已有账号，或注册新账号。")
+            .setPositiveButton("登录") { _, _ -> form(activity, false, changed) }
+            .setNeutralButton("注册账号") { _, _ -> form(activity, true, changed) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     fun show(activity: Activity, changed: () -> Unit) {
         val current = IgebaAccount.session
         if (current != null) {

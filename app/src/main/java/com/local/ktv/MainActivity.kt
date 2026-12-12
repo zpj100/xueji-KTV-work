@@ -647,6 +647,12 @@ class MainActivity : AppCompatActivity() {
 
     /** 统计整库中本地没有的曲目并确认后批量缓存。 */
     private fun confirmCacheMissing() {
+        // 批量缓存的都是在线 i歌霸歌曲，同样需要真实登录账号取址。
+        if (IgebaAccount.session == null) {
+            toast("需登录账号才能下载")
+            IgebaAccountDialog.requireLogin(this) { renderSongPageAfterLogin() }
+            return
+        }
         if (databaseBootstrapRunning) { toast("曲库正在处理，请稍后重试"); return }
         busy(true, "正在统计本地缺失曲目…")
         io.execute {
@@ -4541,7 +4547,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun download(song: Song) {
+        // 在线 i歌霸歌曲需要真实登录账号取址；未登录时先引导登录/注册，避免直接报连接失败。
+        if (!song.isOpenList() && !song.hasLocalFile() && !song.sourceSongNumber.isNullOrBlank()
+            && IgebaAccount.session == null) {
+            toast("需登录账号才能下载")
+            IgebaAccountDialog.requireLogin(this) { renderSongPageAfterLogin() }
+            return
+        }
         downloadSong(song)
+    }
+
+    /** 登录/注册完成后回到当前页面，方便用户重新点歌下载。 */
+    private fun renderSongPageAfterLogin() {
+        runCatching { refreshSongAdapter() }
+        toast("登录成功，可重新点歌下载")
     }
     private fun hasUrl(value: String?): Boolean {
         return value != null && !value.trim { it <= ' ' }.isEmpty()

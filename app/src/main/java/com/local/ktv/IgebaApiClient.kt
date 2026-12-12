@@ -15,7 +15,10 @@ object IgebaApiClient {
     /** i歌霸服务端为 Indy(Delphi) HTTP 服务，缺少该 User-Agent 时会直接拒绝连接 / 返回 502，表现为「failed connect to app.ige8.net」。 */
     const val USER_AGENT = "Mozilla/3.0 (compatible; Indy Library)"
 
-    /** 只读取用户自己正常会话提供的身份；缺省为官方匿名值。 */
+    /** 带状态码的 HTTP 异常：下载器据此识别地址接口的 403 并触发会话自动恢复。 */
+    internal class HttpStatusException(val statusCode: Int, message: String) : IOException(message)
+
+    /** 只读取用户自己正常会话提供的身份；缺省为官方匿名值（仅供目录类请求使用）。 */
     fun userId(): Long {
         return Random.nextLong(100_000L, 1_000_000L)
     }
@@ -51,7 +54,7 @@ object IgebaApiClient {
      * 把非 2xx 响应转成可诊断的异常。
      * 账号服务对未登录/会话失效的地址请求返回 403，原来的“目录接口 HTTP 403”提示会误导用户。
      */
-    private fun httpError(connection: HttpURLConnection, address: Boolean): IOException {
+    private fun httpError(connection: HttpURLConnection, address: Boolean): HttpStatusException {
         val code = connection.responseCode
         val detail = runCatching {
             connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }?.trim()?.take(120)
@@ -62,7 +65,7 @@ object IgebaApiClient {
             IgebaAccount.session == null -> "：i歌霸账号未登录，请先在设置中登录账号"
             else -> "：账号会话已失效或该曲目无下载权限，请重新登录后再试"
         }
-        return IOException((if (address) "歌曲地址接口" else "目录接口") + " HTTP $code" + hint +
+        return HttpStatusException(code, (if (address) "歌曲地址接口" else "目录接口") + " HTTP $code" + hint +
             if (detail.isNotEmpty()) "（服务端：$detail）" else "")
     }
 
