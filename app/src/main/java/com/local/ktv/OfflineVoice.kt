@@ -7,20 +7,18 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
 import org.json.JSONArray
-import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
-import java.io.File
-import java.io.FileOutputStream
-import java.io.IOException
-import java.util.zip.ZipInputStream
+import java.io.ByteArrayOutputStream
+import kotlin.math.sqrt
 
 /**
- * 离线语音（vosk）。
+ * 语音听写（百度在线 REST）。
  *
- * 关键：所有 org.vosk.* 类型都被隔离在 [VoskBridge] 内部，OfflineVoice 本身
- * 不引用任何 vosk 类型。这样在 Android 4.x（API < 21）上，vosk 的类和原生库
- * 永远不会被加载/初始化，避免 UnsatisfiedLinkError 导致启动闪退。
+ * 设计要点：
+ * - 对外接口与旧版（Vosk 离线）保持一致，MainActivity 无需感知引擎切换；
+ * - 不再引用任何 org.vosk.* / 原生库，Android 4.4（API 19）可用；
+ * - 采集麦克风 PCM，用简单 VAD（端点检测）攒出一句完整语音后再提交百度识别，
+ *   避免逐帧上传导致流量与请求数暴增；
+ * - 密钥来自 [BaiduAsrConfig] 加密存储，未配置时 [prepare] 返回 false，安全降级。
  */
 class OfflineVoice(context: Context) {
     fun interface Callback {
@@ -28,80 +26,40 @@ class OfflineVoice(context: Context) {
     }
 
     private val context = context.applicationContext
-    private var model: Any? = null
+    private var credential: BaiduAsrConfig.Credentials? = null
     @Volatile private var listenRunning = false
     private var listenThread: Thread? = null
-    @Volatile private var grammarJson: String? = null
-    @Volatile private var grammarVer = 0
+    @Volatile private var phraseCount = 0
 
-    fun isReady(): Boolean = model != null
+    fun isReady(): Boolean = credential != null
 
-    @Synchronized fun setPhrases(phrases: JSONArray?) {
-        val g = JSONArray()
-        val seen = HashSet<String>()
-        if (phrases != null) {
-            for (i in 0 until phrases.length()) {
-                val p = phrases.optString(i, "").trim()
-                if (p.isEmpty() || !seen.add(p)) continue
-                g.put(p)
-            }
-        }
-        g.put("[unk]")
-        grammarJson = g.toString()
-        grammarVer++
+    /** 有可用密钥即可用（不再有 SDK<21 限制）；密钥有效性由配置页保存时校验。 */
+    fun prepare(): Boolean {
+        credential = BaiduAsrConfig.load(context)
+        return credential != null
     }
 
-    fun prepare(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
-            Log.w(TAG, "Android 5.0 以下不支持离线语音，已跳过")
-            return false
-        }
-        if (model != null) return true
-        return try {
-            VoskBridge.setLogLevelWarnings()
-            val dir = File(context.filesDir, MODEL_NAME)
-            if (!File(dir, READY_MARK).isFile) unpack(dir)
-            model = VoskBridge.loadModel(dir.absolutePath)
-            true
-        } catch (t: Throwable) {
-            Log.w(TAG, "离线语音不可用: $t")
-            model = null
-            false
-        }
+    /** 保留接口：在线 REST 无法下发动态语法，仅记录热词数量供日志参考。 */
+    @Synchronized fun setPhrases(phrases: JSONArray?) {
+        phraseCount = phrases?.length() ?: 0
     }
 
     @Synchronized fun startListen(cb: Callback?) {
-        if (model == null || listenRunning) return
+        if (credential == null || listenRunning) return
+        val cred = credential ?: return
         listenRunning = true
         listenThread = Thread({
-            var recognizer: Any? = null
             var recorder: AudioRecord? = null
-            var ver = -1
             try {
                 recorder = openRecorder()
-                val buf = ByteArray(READ_BYTES)
-                recorder.startRecording()
-                while (listenRunning) {
-                    if (recognizer == null || ver != grammarVer) {
-                        VoskBridge.closeRecognizer(recognizer)
-                        ver = grammarVer
-                        recognizer = makeRecognizer()
-                    }
-                    val n = recorder.read(buf, 0, buf.size)
-                    if (n <= 0) continue
-                    val uttered = VoskBridge.acceptWaveForm(recognizer, buf, n)
-                    if (!uttered) continue
-                    val text = parseText(VoskBridge.getResult(recognizer), true)
-                    if (text.isNotEmpty()) cb?.onText(text)
-                }
+                loop(recorder, cred, cb)
             } catch (t: Throwable) {
-                Log.w(TAG, "常驻听写结束: $t")
+                Log.w(TAG, "语音监听结束: $t")
             } finally {
                 recorder?.runCatching { stop() }
                 recorder?.runCatching { release() }
-                VoskBridge.closeRecognizer(recognizer)
             }
-        }, "ktv-listen")
+        }, "ktv-asr-listen")
         listenThread?.start()
     }
 
@@ -112,21 +70,82 @@ class OfflineVoice(context: Context) {
         t?.runCatching { join(800) }
     }
 
-    private fun makeRecognizer(): Any? {
-        val g = grammarJson
-        if (g != null && g.length > 8) {
-            try {
-                return VoskBridge.createRecognizer(model, SAMPLE_RATE, g)
-            } catch (t: Throwable) {
-                Log.w(TAG, "grammar 不可用，改自由听写: $t")
+    private fun loop(recorder: AudioRecord, cred: BaiduAsrConfig.Credentials, cb: Callback?) {
+        val frame = ByteArray(FRAME_BYTES)
+        recorder.startRecording()
+
+        // 自适应噪声底噪：先采几帧静音估计环境音量
+        var noise = 0f
+        var warmup = 0
+        while (listenRunning && warmup < 6) {
+            val n = recorder.read(frame, 0, frame.size)
+            if (n > 0) { noise += rms(frame, n); warmup++ }
+        }
+        if (warmup > 0) noise /= warmup
+        val threshold = kotlin.math.max(noise * 2.2f, 260f)
+
+        val pcm = ByteArrayOutputStream()
+        var speaking = false
+        var silentFrames = 0
+        var speechFrames = 0
+
+        while (listenRunning) {
+            val n = recorder.read(frame, 0, frame.size)
+            if (n <= 0) continue
+            val level = rms(frame, n)
+            val voiced = level >= threshold
+
+            if (voiced) {
+                if (!speaking) {
+                    // 起始若干帧可能因突发噪声，累积到一定长度才确认为语音
+                    pcm.reset()
+                    speaking = true
+                    speechFrames = 0
+                }
+                silentFrames = 0
+                speechFrames++
+                pcm.write(frame, 0, n)
+            } else if (speaking) {
+                silentFrames++
+                pcm.write(frame, 0, n)
+            }
+
+            val durationMs = speechFrames * FRAME_MS
+            val shouldEnd = speaking && (silentFrames >= END_SILENCE_FRAMES || durationMs >= MAX_UTTERANCE_MS)
+            if (shouldEnd) {
+                speaking = false
+                val clip = pcm.toByteArray()
+                pcm.reset()
+                silentFrames = 0
+                speechFrames = 0
+                // 过滤过短片段（误触发）与过长片段（百度限制）
+                if (durationMs >= MIN_UTTERANCE_MS && clip.size <= MAX_PCM_BYTES) {
+                    val text = runCatching { BaiduAsrClient.recognize(clip, cred) }
+                        .onFailure { Log.w(TAG, "识别请求失败: $it") }
+                        .getOrNull()
+                    if (!text.isNullOrEmpty()) cb?.onText(text)
+                }
             }
         }
-        return VoskBridge.createRecognizer(model, SAMPLE_RATE, null)
+    }
+
+    /** 均方根振幅，作为端点检测的能量指标。 */
+    private fun rms(buf: ByteArray, len: Int): Float {
+        if (len < 2) return 0f
+        var sum = 0.0
+        var i = 0
+        while (i + 1 < len) {
+            val s = (buf[i].toInt() and 0xFF) or (buf[i + 1].toInt() shl 8)
+            val v = if (s > 32767) s - 65536 else s
+            sum += v.toDouble() * v
+            i += 2
+        }
+        return sqrt(sum / (len / 2)).toFloat()
     }
 
     private fun openRecorder(): AudioRecord {
         val min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val recBuf = maxOf(min, 16000)
+        val recBuf = maxOf(min, FRAME_BYTES * 4)
         val sources = if (Build.VERSION.SDK_INT >= 11) intArrayOf(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
@@ -143,98 +162,17 @@ class OfflineVoice(context: Context) {
 
     fun close() {
         stopListen()
-        VoskBridge.closeModel(model)
-        model = null
-    }
-
-    private fun unpack(dir: File) {
-        deleteContents(dir)
-        if (!dir.isDirectory && !dir.mkdirs()) throw IOException("无法创建模型目录")
-        val zip = ZipInputStream(BufferedInputStream(context.assets.open(ASSET_ZIP), 1 shl 16))
-        zip.use {
-            val buf = ByteArray(1 shl 16)
-            val prefix = "$MODEL_NAME/"
-            while (true) {
-                val entry = it.nextEntry ?: break
-                var name = entry.name.replace('\\', '/')
-                if (name.contains("..")) throw IOException("非法模型路径")
-                if (name.startsWith(prefix)) name = name.substring(prefix.length)
-                if (name.isEmpty()) continue
-                val out = File(dir, name)
-                val rootPath = dir.canonicalPath
-                val outPath = out.canonicalPath
-                if (!outPath.startsWith(rootPath + File.separator) && outPath != rootPath) {
-                    throw IOException("非法模型路径")
-                }
-                if (entry.isDirectory) {
-                    out.mkdirs()
-                    continue
-                }
-                out.parentFile?.mkdirs()
-                BufferedOutputStream(FileOutputStream(out), 1 shl 16).use { bos ->
-                    while (true) {
-                        val n = it.read(buf)
-                        if (n <= 0) break
-                        bos.write(buf, 0, n)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun deleteContents(dir: File) {
-        dir.listFiles()?.forEach { f ->
-            if (f.isDirectory) deleteContents(f)
-            f.delete()
-        }
+        credential = null
     }
 
     companion object {
+        private const val TAG = "KtvVoice"
         const val SAMPLE_RATE = 16000
-        private const val TAG = "KtvOfflineVoice"
-        private const val MODEL_NAME = "vosk-model-small-cn-0.22"
-        private const val ASSET_ZIP = "$MODEL_NAME.zip"
-        private const val READY_MARK = "am/final.mdl"
-        private const val READ_BYTES = 4000
-
-        private fun parseText(raw: String?, finalResult: Boolean): String = try {
-            val json = JSONObject(raw ?: "{}")
-            json.optString(if (finalResult) "text" else "partial", "")
-                .replace(" ", "")
-                .replace("[unk]", "")
-                .replace("unk", "")
-        } catch (_: Exception) {
-            ""
-        }
-    }
-
-    /**
-     * vosk 桥接层。所有 org.vosk.* 引用都集中在此对象内，
-     * 仅在 prepare() 通过 SDK 检查后才会被加载。
-     */
-    private object VoskBridge {
-        fun setLogLevelWarnings() {
-            org.vosk.LibVosk.setLogLevel(org.vosk.LogLevel.WARNINGS)
-        }
-
-        fun loadModel(path: String): Any = org.vosk.Model(path)
-
-        fun closeModel(model: Any?) {
-            (model as? org.vosk.Model)?.runCatching { close() }
-        }
-
-        fun createRecognizer(model: Any?, sampleRate: Int, grammar: String?): Any? =
-            if (grammar != null) org.vosk.Recognizer(model as org.vosk.Model, sampleRate.toFloat(), grammar)
-            else org.vosk.Recognizer(model as org.vosk.Model, sampleRate.toFloat())
-
-        fun closeRecognizer(recognizer: Any?) {
-            (recognizer as? org.vosk.Recognizer)?.runCatching { close() }
-        }
-
-        fun acceptWaveForm(recognizer: Any?, buf: ByteArray, n: Int): Boolean =
-            (recognizer as? org.vosk.Recognizer)?.acceptWaveForm(buf, n) == true
-
-        fun getResult(recognizer: Any?): String? =
-            (recognizer as? org.vosk.Recognizer)?.result
+        private const val FRAME_MS = 50L
+        private const val FRAME_BYTES = (SAMPLE_RATE / 1000 * FRAME_MS * 2).toInt() // 50ms * 16k * 2B = 1600
+        private const val END_SILENCE_FRAMES = 8 // 静音 400ms 判为一句结束
+        private const val MIN_UTTERANCE_MS = 500L
+        private const val MAX_UTTERANCE_MS = 8000L
+        private const val MAX_PCM_BYTES = 10 * 1024 * 1024 // 百度短语音上限 10MB
     }
 }

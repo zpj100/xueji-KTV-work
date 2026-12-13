@@ -8125,9 +8125,16 @@ class MainActivity : AppCompatActivity() {
             SettingsEntry(
                 R.drawable.ott_ic_ai,
                 "语音点歌",
-                if (voiceEngineEnabled) "常驻听写：说来一首 / 小微小微 + 歌名" else "已关闭，开启后可语音点歌、切歌、重唱",
+                if (!BaiduAsrConfig.isConfigured(this)) "需先填写百度密钥（在线识别，支持安卓4.4）"
+                else if (voiceEngineEnabled) "在线识别：说来一首 / 小微小微 + 歌名" else "已关闭，开启后可语音点歌、切歌、重唱",
                 if (voiceEngineEnabled) "关闭" else "开启",
             ) { toggleVoiceEngine() },
+            SettingsEntry(
+                R.drawable.ott_ic_data_setting,
+                "语音识别密钥",
+                if (BaiduAsrConfig.isConfigured(this)) "已填写，加密保存在本机（点此修改）" else "百度 AppID / API Key / Secret Key",
+                "填写",
+            ) { showBaiduAsrConfigDialog() },
             SettingsEntry(R.drawable.ott_ic_udisk_add_song, "网盘登录", cloudLoginSubtitle(), "登录") { cloudDiskBrowser.showHub() },
             SettingsEntry(
                 R.drawable.ott_ic_about_us,
@@ -10438,8 +10445,13 @@ class MainActivity : AppCompatActivity() {
         voiceEngineEnabled = !voiceEngineEnabled
         saveState()
         if (voiceEngineEnabled) {
-            toast("已开启语音点歌")
-            startOfflineVoice()
+            if (!BaiduAsrConfig.isConfigured(this)) {
+                toast("请先填写百度语音密钥")
+                showBaiduAsrConfigDialog()
+            } else {
+                toast("已开启语音点歌")
+                startOfflineVoice()
+            }
         } else {
             toast("已关闭语音点歌")
             stopOfflineVoice()
@@ -10447,8 +10459,103 @@ class MainActivity : AppCompatActivity() {
         showSettingsPage(false)
     }
 
+    /** 百度语音识别密钥配置弹窗：填写即加密存本机，可测试连通性。 */
+    private fun showBaiduAsrConfigDialog() {
+        val density = resources.displayMetrics.density
+        val pad = (20 * density).toInt()
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, pad / 2)
+        }
+        fun input(label: String, value: String, password: Boolean) = EditText(this).apply {
+            hint = label
+            setText(value)
+            inputType = if (password)
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            else InputType.TYPE_CLASS_TEXT
+            isSingleLine = true
+            isSaveEnabled = false
+            body.addView(this)
+        }
+        val saved = BaiduAsrConfig.load(this)
+        val appIdInput = input("AppID（纯数字）", saved?.appId.orEmpty(), false)
+        val apiKeyInput = input("API Key", saved?.apiKey.orEmpty(), false)
+        val secretInput = input("Secret Key", saved?.secretKey.orEmpty(), true)
+        val status = TextView(this).apply {
+            text = if (saved != null)
+                "密钥已加密保存在本机。修改后请点“保存并测试”。"
+            else
+                "在百度智能云创建语音识别应用后，填入 AppID / API Key / Secret Key。密钥只加密保存在本机，不上传。"
+            setPadding(0, pad / 2, 0, 0)
+            body.addView(this)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("语音识别密钥（百度）")
+            .setView(ScrollView(this).apply { addView(body) })
+            .setPositiveButton("保存并测试", null)
+            .setNeutralButton("清空密钥", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            val submit = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val clear = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            var busy = false
+            clear.setOnClickListener {
+                BaiduAsrConfig.clear(this)
+                stopOfflineVoice()
+                status.text = "已清空密钥。语音点歌已关闭。"
+                showSettingsPage(false)
+            }
+            submit.setOnClickListener {
+                if (busy) return@setOnClickListener
+                val appId = appIdInput.text.toString().trim()
+                val apiKey = apiKeyInput.text.toString().trim()
+                val secret = secretInput.text.toString().trim()
+                if (appId.isEmpty() || apiKey.isEmpty() || secret.isEmpty()) {
+                    status.text = "三项都需要填写。"
+                    return@setOnClickListener
+                }
+                busy = true
+                submit.isEnabled = false
+                status.text = "正在验证密钥..."
+                io.execute {
+                    val result = runCatching {
+                        val cred = BaiduAsrConfig.Credentials(appId, apiKey, secret)
+                        BaiduAsrClient.verify(cred) // 换 token 验证密钥有效性
+                        BaiduAsrConfig.save(this, cred)
+                    }
+                    main.post {
+                        if (isFinishing || isDestroyed || !dialog.isShowing) return@post
+                        busy = false
+                        submit.isEnabled = true
+                        result.fold(
+                            onSuccess = {
+                                status.text = "验证通过，密钥已加密保存。可开启语音点歌。"
+                                toast("密钥保存成功")
+                                // 密钥变更后重建引擎
+                                stopOfflineVoice()
+                                showSettingsPage(false)
+                            },
+                            onFailure = {
+                                status.text = "验证失败：${it.message?.take(160) ?: "请检查密钥与网络"}"
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        dialog.showForTv()
+    }
+
     private fun startOfflineVoice() {
-        if (!voiceEngineEnabled || Build.VERSION.SDK_INT < 21) return
+        if (!voiceEngineEnabled) return
+        if (!BaiduAsrConfig.isConfigured(this)) {
+            // 未配置百度密钥：静默跳过，设置页会给出引导
+            offlineVoice = null
+            offlineVoiceReady = false
+            return
+        }
         if (offlineVoiceReady && offlineVoice != null) {
             startAlwaysListen()
             return
@@ -10461,7 +10568,7 @@ class MainActivity : AppCompatActivity() {
                     offlineVoice = engine
                     offlineVoiceReady = true
                     refreshVoiceGrammar()
-                    toast("已启用离线语音")
+                    toast("已启用语音点歌（在线识别）")
                     startAlwaysListen()
                 } else {
                     offlineVoice = null
@@ -10504,7 +10611,7 @@ class MainActivity : AppCompatActivity() {
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     private fun startAlwaysListen() {
-        if (!voiceEngineEnabled || Build.VERSION.SDK_INT < 21) return
+        if (!voiceEngineEnabled) return
         if (!offlineVoiceReady || offlineVoice == null || alwaysListen) return
         if (!hasMicPermission()) {
             if (Build.VERSION.SDK_INT >= 23) {
