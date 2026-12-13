@@ -5,16 +5,17 @@ import java.util.Locale
 
 object VoiceCommander {
     private val COMMANDS = arrayOf(
-        "来一首", "来一首歌", "唱一首", "唱一首歌", "点一首", "点一首歌", "来一曲",
+        "小K小K", "小k小k", "来一首", "来一首歌", "唱一首", "唱一首歌", "点一首", "点一首歌", "来一曲",
         "小微小微", "小美小美", "我想听", "点歌",
+        "第一首", "第二首", "第三首", "第四首", "第五首",
         "切歌", "重唱", "暂停", "停止", "播放", "继续", "伴唱", "伴奏", "原唱",
     )
-    // 唤醒/前缀：优先使用「唱一首 / 来一首」等点歌前缀，降低对设备唤醒词（小微小微等）
-    // 的依赖——离线小模型对这类词汇识别率不稳定，导致“语音识别不到”。
+    // 唤醒/前缀：以「小K小K」为首选唤醒词，其余常见说法兼容保留。
+    // stripWake / hasWake 对大小写不敏感，识别引擎可能返回「小k小k」。
     private val WAKES = arrayOf(
+        "小K小K", "小k小k", "小微小微", "小美小美", "小薇小薇", "小为小为",
         "唱一首", "来一首", "点一首", "来一曲", "唱首", "来首",
         "我想听", "点歌", "唱一首歌", "来一首歌", "点一首歌",
-        "小微小微", "小美小美", "小薇小薇", "小为小为",
     )
 
     data class Match(val hit: Boolean, val query: String, val songs: List<Song>)
@@ -32,13 +33,41 @@ object VoiceCommander {
 
     fun stripWake(text: String?): String {
         var t = compact(text)
-        for (w in WAKES) t = t.replace(w, "")
+        for (w in WAKES) {
+            // 大小写不敏感移除（识别引擎对「小K小K」可能输出「小k小k」）。
+            val lower = t.lowercase(Locale.ROOT)
+            var at = lower.indexOf(w.lowercase(Locale.ROOT))
+            while (at >= 0) {
+                t = t.removeRange(at, at + w.length)
+                val l = t.lowercase(Locale.ROOT)
+                at = l.indexOf(w.lowercase(Locale.ROOT), at)
+            }
+        }
         return t
     }
 
     fun hasWake(text: String?): Boolean {
+        val t = compact(text).lowercase(Locale.ROOT)
+        return WAKES.any { t.contains(it.lowercase(Locale.ROOT)) }
+    }
+
+    /**
+     * 解析「第N首 / 第N个 / 来第N首」中的序号，返回 1 基索引；无匹配返回 -1。
+     * 同时支持中文数字（一二三四五六七八九十）与阿拉伯数字。
+     */
+    fun pickIndex(text: String?): Int {
         val t = compact(text)
-        return WAKES.any { t.contains(it) }
+        val cn = mapOf('一' to 1, '二' to 2, '两' to 2, '三' to 3, '四' to 4, '五' to 5,
+            '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+        val re = Regex("第([0-9]{1,2}|[一二两三四五六七八九十]{1,3})(首|个|曲|首歌)?")
+        val m = re.find(t) ?: return -1
+        val raw = m.groupValues[1]
+        val n = if (raw.all { it.isDigit() }) raw.toIntOrNull() ?: -1
+        else if (raw == "十") 10
+        else if (raw.startsWith("十")) 10 + (cn[raw.getOrNull(1)] ?: 0)
+        else if (raw.endsWith("十")) (cn[raw[0]] ?: 0) * 10
+        else cn[raw.getOrNull(0)] ?: -1
+        return if (n in 1..20) n else -1
     }
 
     fun phrases(titles: List<String>): JSONArray {

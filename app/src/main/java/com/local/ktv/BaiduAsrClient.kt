@@ -24,25 +24,29 @@ import javax.net.ssl.SSLSocketFactory
 internal object BaiduAsrClient {
     private const val TAG = "BaiduAsrClient"
     private const val TOKEN_URL = "https://aip.baidubce.com/oauth/2.0/token"
-    private const val ASR_URL = "https://vop.baidu.com/server_api"
-    private const val DEV_PID = 1537 // 普通话（带标点），点歌场景再由 VoiceCommander 清洗
+    // 2026-12：老接口 server_api(1537) 对部分应用返回 3302 无权限；增强版 pro_api(80001) 实测可用。
+    private const val ASR_URL = "https://vop.baidu.com/pro_api"
+    private const val DEV_PID = 80001 // 增强版普通话（自带标点），点歌场景再由 VoiceCommander 清洗
     private const val CUID_PREFIX = "xueji-ktv-"
 
     @Volatile private var cachedToken: String? = null
     @Volatile private var tokenExpireAt = 0L
 
-    /** 校验密钥是否有效（能换到 token），用于配置页保存前测试。 */
+    /**
+     * 真发一次识别请求校验密钥与接口权限（用于配置页「测试」按钮）。
+     * 只换 token 无法发现 3302（应用未开通对应接口），必须用一段真实 PCM 打到识别接口。
+     * 返回识别到的文本（静音通常为空或「我不知道。」），异常即代表不可用。
+     */
     fun verify(cred: BaiduAsrConfig.Credentials): String {
         require(cred.complete()) { "请填写完整的 AppID / API Key / Secret Key" }
         val token = fetchToken(cred.apiKey, cred.secretKey)
         if (token.isEmpty()) throw IOException("密钥无效或网络不可用")
-        return token
+        return recognize(ByteArray(3200), cred, token) // 0.1s 静音探测，足以触发接口权限校验
     }
 
-    /** 识别一段 PCM（16k/16bit/mono），抛出可读异常。 */
-    fun recognize(pcm: ByteArray, cred: BaiduAsrConfig.Credentials): String {
+    /** 识别指定 token（供 verify 复用，避免重复换 token）。 */
+    private fun recognize(pcm: ByteArray, cred: BaiduAsrConfig.Credentials, token: String): String {
         if (pcm.isEmpty()) return ""
-        val token = token(cred)
         val body = JSONObject()
             .put("format", "pcm")
             .put("rate", 16000)
@@ -54,7 +58,6 @@ internal object BaiduAsrClient {
             .put("speech", Base64.encodeToString(pcm, Base64.NO_WRAP))
             .toString()
             .toByteArray(Charsets.UTF_8)
-
         val conn = open(ASR_URL)
         try {
             conn.requestMethod = "POST"
@@ -70,11 +73,11 @@ internal object BaiduAsrClient {
             val json = JSONObject(text)
             val err = json.optInt("err_no", -1)
             if (err != 0) {
-                // token 失效类错误：清缓存，下次重取
                 if (err == 110 || err == 111 || err == 6 || err == 3301 || err == 3302 || err == 32768) {
                     invalidateToken()
                 }
-                throw IOException("识别失败($err)：${json.optString("err_msg").take(100)}")
+                val hint = if (err == 3302 || err == 6) "（请在百度控制台为该应用开通「短语音识别增强版」接口）" else ""
+                throw IOException("识别失败($err)：${json.optString("err_msg").take(80)}$hint")
             }
             val result = json.optJSONArray("result") ?: return ""
             val sb = StringBuilder()
@@ -83,6 +86,12 @@ internal object BaiduAsrClient {
         } finally {
             conn.disconnect()
         }
+    }
+
+    /** 识别一段 PCM（16k/16bit/mono），抛出可读异常。 */
+    fun recognize(pcm: ByteArray, cred: BaiduAsrConfig.Credentials): String {
+        if (pcm.isEmpty()) return ""
+        return recognize(pcm, cred, token(cred))
     }
 
     private fun token(cred: BaiduAsrConfig.Credentials): String {

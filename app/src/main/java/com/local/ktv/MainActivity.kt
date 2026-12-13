@@ -398,6 +398,9 @@ class MainActivity : AppCompatActivity() {
     private var alwaysListen = false
     private var voiceArmed = false
     private val voiceArmedExpire = Runnable { voiceArmed = false }
+    // 最近一次语音搜索结果，供「第N首」语音选歌（2 分钟内有效）。
+    private var lastVoiceHits: List<Song> = emptyList()
+    private var lastVoiceHitsAt = 0L
     private var lightMode: String? = "自动"
     private var audioDelayMs = 0
     private var screenBrightness = 80
@@ -8125,15 +8128,15 @@ class MainActivity : AppCompatActivity() {
             SettingsEntry(
                 R.drawable.ott_ic_ai,
                 "语音点歌",
-                if (!BaiduAsrConfig.isConfigured(this)) "需先填写百度密钥（在线识别，支持安卓4.4）"
-                else if (voiceEngineEnabled) "在线识别：说来一首 / 小微小微 + 歌名" else "已关闭，开启后可语音点歌、切歌、重唱",
+                if (voiceEngineEnabled) "在线识别：说 小K小K + 歌名（支持安卓4.4）" else "已关闭，开启后可语音点歌、切歌、重唱",
                 if (voiceEngineEnabled) "关闭" else "开启",
             ) { toggleVoiceEngine() },
             SettingsEntry(
                 R.drawable.ott_ic_data_setting,
                 "语音识别密钥",
-                if (BaiduAsrConfig.isConfigured(this)) "已填写，加密保存在本机（点此修改）" else "百度 AppID / API Key / Secret Key",
-                "填写",
+                if (BaiduAsrConfig.isCustom(this)) "使用你保存的密钥（本机加密），点此修改或恢复内置"
+                else "已内置可用密钥（加密），可填入自己的密钥覆盖",
+                "设置",
             ) { showBaiduAsrConfigDialog() },
             SettingsEntry(R.drawable.ott_ic_udisk_add_song, "网盘登录", cloudLoginSubtitle(), "登录") { cloudDiskBrowser.showHub() },
             SettingsEntry(
@@ -10445,13 +10448,9 @@ class MainActivity : AppCompatActivity() {
         voiceEngineEnabled = !voiceEngineEnabled
         saveState()
         if (voiceEngineEnabled) {
-            if (!BaiduAsrConfig.isConfigured(this)) {
-                toast("请先填写百度语音密钥")
-                showBaiduAsrConfigDialog()
-            } else {
-                toast("已开启语音点歌")
-                startOfflineVoice()
-            }
+            // 密钥已内置（也可用自己的覆盖），直接开启；开启后提示唤醒词用法。
+            toast("已开启语音点歌，说「小K小K + 歌名」")
+            startOfflineVoice()
         } else {
             toast("已关闭语音点歌")
             stopOfflineVoice()
@@ -10459,7 +10458,7 @@ class MainActivity : AppCompatActivity() {
         showSettingsPage(false)
     }
 
-    /** 百度语音识别密钥配置弹窗：填写即加密存本机，可测试连通性。 */
+    /** 百度语音识别密钥配置弹窗：保存与测试分开；按钮绑定走 showForTv 的 afterShow，避免被 TV 焦点监听器覆盖。 */
     private fun showBaiduAsrConfigDialog() {
         val density = resources.displayMetrics.density
         val pad = (20 * density).toInt()
@@ -10477,75 +10476,84 @@ class MainActivity : AppCompatActivity() {
             isSaveEnabled = false
             body.addView(this)
         }
-        val saved = BaiduAsrConfig.load(this)
-        val appIdInput = input("AppID（纯数字）", saved?.appId.orEmpty(), false)
-        val apiKeyInput = input("API Key", saved?.apiKey.orEmpty(), false)
-        val secretInput = input("Secret Key", saved?.secretKey.orEmpty(), true)
+        val current = BaiduAsrConfig.load(this)
+        val appIdInput = input("AppID（纯数字）", current?.appId.orEmpty(), false)
+        val apiKeyInput = input("API Key", current?.apiKey.orEmpty(), false)
+        val secretInput = input("Secret Key", current?.secretKey.orEmpty(), true)
         val status = TextView(this).apply {
-            text = if (saved != null)
-                "密钥已加密保存在本机。修改后请点“保存并测试”。"
+            text = if (BaiduAsrConfig.isCustom(this@MainActivity))
+                "当前使用你保存的密钥（本机加密）。「保存」仅存储，「测试」会真发一次识别。"
             else
-                "在百度智能云创建语音识别应用后，填入 AppID / API Key / Secret Key。密钥只加密保存在本机，不上传。"
+                "已内置可用密钥。可填入自己的密钥覆盖；「保存」仅存储，「测试」会真发一次识别。"
             setPadding(0, pad / 2, 0, 0)
+            body.addView(this)
+        }
+        val restore = TextView(this).apply {
+            text = "恢复使用内置密钥"
+            setPadding(0, pad / 3, 0, 0)
+            setTextColor(0xFF4FC3F7.toInt())
+            isFocusable = true
+            isClickable = true
             body.addView(this)
         }
         val dialog = AlertDialog.Builder(this)
             .setTitle("语音识别密钥（百度）")
             .setView(ScrollView(this).apply { addView(body) })
-            .setPositiveButton("保存并测试", null)
-            .setNeutralButton("清空密钥", null)
-            .setNegativeButton("取消", null)
+            .setPositiveButton("保存", null)
+            .setNeutralButton("测试", null)
+            .setNegativeButton("关闭", null)
             .create()
-        dialog.setOnShowListener {
-            dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            val submit = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-            val clear = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
-            var busy = false
-            clear.setOnClickListener {
-                BaiduAsrConfig.clear(this)
-                stopOfflineVoice()
-                status.text = "已清空密钥。语音点歌已关闭。"
-                showSettingsPage(false)
+        var busy = false
+        fun readInput(): BaiduAsrConfig.Credentials? {
+            val appId = appIdInput.text.toString().trim()
+            val apiKey = apiKeyInput.text.toString().trim()
+            val secret = secretInput.text.toString().trim()
+            if (appId.isEmpty() || apiKey.isEmpty() || secret.isEmpty()) {
+                status.text = "三项都需要填写。"
+                return null
             }
-            submit.setOnClickListener {
-                if (busy) return@setOnClickListener
-                val appId = appIdInput.text.toString().trim()
-                val apiKey = apiKeyInput.text.toString().trim()
-                val secret = secretInput.text.toString().trim()
-                if (appId.isEmpty() || apiKey.isEmpty() || secret.isEmpty()) {
-                    status.text = "三项都需要填写。"
-                    return@setOnClickListener
-                }
-                busy = true
-                submit.isEnabled = false
-                status.text = "正在验证密钥..."
-                io.execute {
-                    val result = runCatching {
-                        val cred = BaiduAsrConfig.Credentials(appId, apiKey, secret)
-                        BaiduAsrClient.verify(cred) // 换 token 验证密钥有效性
-                        BaiduAsrConfig.save(this, cred)
-                    }
-                    main.post {
-                        if (isFinishing || isDestroyed || !dialog.isShowing) return@post
-                        busy = false
-                        submit.isEnabled = true
-                        result.fold(
-                            onSuccess = {
-                                status.text = "验证通过，密钥已加密保存。可开启语音点歌。"
-                                toast("密钥保存成功")
-                                // 密钥变更后重建引擎
-                                stopOfflineVoice()
-                                showSettingsPage(false)
-                            },
-                            onFailure = {
-                                status.text = "验证失败：${it.message?.take(160) ?: "请检查密钥与网络"}"
-                            },
-                        )
-                    }
+            return BaiduAsrConfig.Credentials(appId, apiKey, secret)
+        }
+        fun doSave() {
+            val cred = readInput() ?: return
+            BaiduAsrConfig.save(this, cred) // 仅加密存储，不验证
+            status.text = "已加密保存到本机（当前生效）。如需确认可用，请点「测试」。"
+            toast("密钥已保存")
+            stopOfflineVoice() // 密钥变更后重建引擎
+        }
+        fun doTest() {
+            if (busy) return
+            val cred = readInput() ?: return
+            busy = true
+            status.text = "正在测试识别接口（真发一次请求）..."
+            io.execute {
+                val result = runCatching { BaiduAsrClient.verify(cred) }
+                main.post {
+                    if (isFinishing || isDestroyed || !dialog.isShowing) return@post
+                    busy = false
+                    result.fold(
+                        onSuccess = {
+                            status.text = "测试通过：接口可用${if (it.isNotBlank()) "（识别到：$it）" else "（静音探测）"}。点「保存」使其生效。"
+                        },
+                        onFailure = {
+                            status.text = "测试失败：${it.message?.take(180) ?: "请检查密钥与网络"}"
+                        },
+                    )
                 }
             }
         }
-        dialog.showForTv()
+        // 关键：按钮绑定放进 afterShow，绝不在外部另设 setOnShowListener（会被 showForTv 覆盖）。
+        dialog.showForTv(afterShow = {
+            dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { doSave() }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { doTest() }
+            restore.setOnClickListener {
+                BaiduAsrConfig.clear(this@MainActivity)
+                status.text = "已恢复内置密钥。"
+                toast("已恢复内置密钥")
+                stopOfflineVoice()
+            }
+        })
     }
 
     private fun startOfflineVoice() {
@@ -10628,6 +10636,27 @@ class MainActivity : AppCompatActivity() {
     private fun onVoiceText(text: String?) {
         val raw = VoiceCommander.compact(text)
         if (raw.isEmpty()) return
+        // 「第N首」语音选歌：仅对 2 分钟内的最近一次语音搜索结果生效。
+        val pick = VoiceCommander.pickIndex(raw)
+        if (pick > 0) {
+            val fresh = System.currentTimeMillis() - lastVoiceHitsAt <= 120_000L
+            if (fresh && lastVoiceHits.isNotEmpty()) {
+                if (pick <= lastVoiceHits.size) {
+                    val song = lastVoiceHits[pick - 1]
+                    addToQueue(song)
+                    toast("语音点歌：第 $pick 首 ${song.title}")
+                    voiceArmed = false
+                    return
+                }
+                toast("只有 ${lastVoiceHits.size} 首结果，没有第 $pick 首")
+                return
+            }
+            // 无近期结果时，把序号后的内容当歌名处理（如「第一首 月亮」）。
+            val rest = raw.replace(Regex("^第[0-9一二两三四五六七八九十]{1,3}(首|个|曲)?"), "")
+            if (rest.length >= 2) { voiceFind(rest, false); return }
+            toast("请先说歌名搜索，再说第几首")
+            return
+        }
         when {
             raw.contains("切歌") -> { playNext(); toast("语音：切歌"); return }
             raw.contains("重唱") -> { replay(); toast("语音：重唱"); return }
@@ -10662,7 +10691,7 @@ class MainActivity : AppCompatActivity() {
             voiceArmed = true
             main.removeCallbacks(voiceArmedExpire)
             main.postDelayed(voiceArmedExpire, 8000)
-            toast("请接着说歌名，例如：来一首 月亮代表我的心")
+            toast("请接着说歌名，例如：小K小K 月亮代表我的心")
             return
         }
         voiceArmed = false
@@ -10671,30 +10700,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun voiceFind(query: String, quiet: Boolean) {
-        val songs = library.allSongs()
-        val matched = VoiceCommander.match(query, songs)
+        // 本地库 + 在线曲库一起搜；本地已下载排前面，供「第N首」直接点播。
+        val local = library.allSongs()
+        val remote = runCatching { library.muse.searchSongs(query, 0, 40) }.getOrDefault(emptyList())
+        val pool = (local + remote).distinct()
+        val matched = VoiceCommander.match(query, pool)
         val useQuery = if (matched.hit) matched.query else query
         val hits = if (matched.songs.isNotEmpty()) matched.songs
-            else library.search(useQuery, 0, 20).songs
+            else runCatching { library.search(useQuery, 0, 20).songs }.getOrDefault(emptyList())
+                .plus(runCatching { library.muse.searchSongs(useQuery, 0, 20) }.getOrDefault(emptyList()))
+                .distinct()
+                .sortedByDescending { it.hasLocalFile() }
         if (quiet && !matched.hit && hits.isEmpty()) return
+        if (hits.isEmpty()) {
+            if (!quiet) toast("本机与在线曲库都没有「$useQuery」")
+            return
+        }
+        // 记住结果（2 分钟内说「第N首」可直接点播）。
+        lastVoiceHits = hits.take(20)
+        lastVoiceHitsAt = System.currentTimeMillis()
         if (hits.size == 1) {
             addToQueue(hits[0])
             toast("语音点歌：${hits[0].title}")
             return
         }
-        if (hits.isNotEmpty()) {
-            searchScope = "song"
-            setSearchText(useQuery)
-            activeSearchQuery = useQuery
-            browseMode = "search"
-            browseParam = useQuery
-            browsePage = 0
-            listTitle?.text = "语音搜索: $useQuery"
-            loadBrowsePage()
-            toast(if (hits.size <= 5) "找到 ${hits.size} 首，请选一首" else "语音搜索：$useQuery")
-            return
-        }
-        if (!quiet) toast("本机没有「$useQuery」")
+        searchScope = "song"
+        setSearchText(useQuery)
+        activeSearchQuery = useQuery
+        browseMode = "search"
+        browseParam = useQuery
+        browsePage = 0
+        listTitle?.text = "语音搜索: $useQuery"
+        loadBrowsePage()
+        toast("找到 ${hits.size} 首，说「第几首」点播，例如：第一首")
     }
 
     private fun openLiveTv() {
