@@ -9106,7 +9106,7 @@ class MainActivity : AppCompatActivity() {
      * 加载浏览分页数据
      */
     private fun loadBrowsePage() {
-        if (!library.muse.isAvailable() && browseMode != "search") {
+        if (!library.muse.isAvailable() && browseMode != "search" && browseMode != "voice") {
             catalogRefreshPending = true
             busy(true, "曲库加载中...")
             return
@@ -9132,8 +9132,8 @@ class MainActivity : AppCompatActivity() {
             requestedPage,
             pageSize,
         )
-        // 搜索包含可插拔介质，不复用旧页面，避免加歌/拔盘后仍返回过期结果。
-        val cached = if (requestedMode == "search") null
+        // 搜索/语音结果包含可插拔介质或实时结果，不复用旧页面，避免加歌/拔盘后仍返回过期结果。
+        val cached = if (requestedMode == "search" || requestedMode == "voice") null
             else synchronized(browsePageCache) { browsePageCache[key] }
         if (cached != null) {
             applyBrowsePage(key, cached, requestVersion)
@@ -9165,6 +9165,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun queryBrowsePage(key: BrowseCacheKey): BrowsePageResult {
+            if (key.mode == "voice") {
+                // 语音搜索结果已在内存中（本地+在线合并、最近一次搜索），直接分页，
+                // 保证屏幕所见与「第N首」点播用的是同一批数据。
+                val all = lastVoiceHits
+                val from = key.page * key.pageSize
+                val page = if (from >= all.size) emptyList()
+                    else all.subList(from, minOf(from + key.pageSize, all.size))
+                return BrowsePageResult(page, all.size)
+            }
             if (key.mode == "search") {
                 val result = library.search(key.param, key.page * key.pageSize, key.pageSize, key.language)
                 return BrowsePageResult(result.songs, result.total)
@@ -10724,15 +10733,25 @@ class MainActivity : AppCompatActivity() {
             toast("语音点歌：${hits[0].title}")
             return
         }
+        // 真正切到歌曲列表页：语音结果用独立的 voice 浏览模式，
+        // 列表直接展示 lastVoiceHits（本地+在线合并），与「第N首」点播完全一致。
         searchScope = "song"
+        showSubPageShell("主页 / 歌名")
+        currentTabIndex = 0
+        setupTabs()
+        currentCategories.clear()
+        currentCategories.add("全部")
+        currentCategoryIndex = 0
+        searchLanguage = "全部"
+        updateCategories()
         setSearchText(useQuery)
         activeSearchQuery = useQuery
-        browseMode = "search"
+        browseMode = "voice"
         browseParam = useQuery
         browsePage = 0
         listTitle?.text = "语音搜索: $useQuery"
         loadBrowsePage()
-        toast("找到 ${hits.size} 首，说「第几首」点播，例如：第一首")
+        toast("找到 ${lastVoiceHits.size} 首，点选歌曲或说「第几首」点播")
     }
 
     private fun openLiveTv() {
