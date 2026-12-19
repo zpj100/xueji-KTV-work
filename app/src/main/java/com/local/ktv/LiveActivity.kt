@@ -48,7 +48,8 @@ class LiveActivity : Activity() {
     private var chIndex = 0
     private var sources = ArrayList<String>()
     private var srcIndex = 0
-    private var failStreak = 0
+    /** 已从跨源索引补入的地址数（上限 LiveCatalog.CROSS_LIMIT）。 */
+    private var crossAdded = 0
     private val timeout = Runnable { autoSwitch("起播超时10s") }
 
     private val hideSelectorTask = Runnable { hideSelector() }
@@ -118,6 +119,8 @@ class LiveActivity : Activity() {
             return
         }
         activeCategory = channels[chIndex].category
+        // 后台构建跨源频道索引（本地缓存优先，必要时联网重建），供播放失败自动换源使用。
+        LiveCatalog.ensureIndex(applicationContext)
         buildSelector()
         buildControls()
         buildToggleButton()
@@ -354,7 +357,6 @@ class LiveActivity : Activity() {
         engine = playback
         playback.attach(view)
         playback.setOnPreparedListener {
-            failStreak = 0
             handler.removeCallbacks(timeout)
         }
         playback.setOnErrorListener { _, what, extra ->
@@ -370,7 +372,7 @@ class LiveActivity : Activity() {
         sources = ArrayList(ch.altList)
         if (sources.isEmpty()) sources += ch.url
         srcIndex = sources.indexOf(ch.url).coerceAtLeast(0)
-        failStreak = 0
+        crossAdded = 0
         tried.clear()
         refreshHighlights()
         playSource(srcIndex)
@@ -391,11 +393,7 @@ class LiveActivity : Activity() {
     }
 
     private fun autoSwitch(reason: String) {
-        failStreak++
-        if (failStreak >= 5) {
-            Toast.makeText(this, "${channels[chIndex].name} 多条源均不可用（$reason）", Toast.LENGTH_SHORT).show()
-            return
-        }
+        // 1) 先在本频道已有地址（含已补入的跨源地址）里找未试过的。
         for (i in sources.indices) {
             if (sources[i] !in tried) {
                 Toast.makeText(this, "切到备源 ${i + 1}/${sources.size}", Toast.LENGTH_SHORT).show()
@@ -403,7 +401,29 @@ class LiveActivity : Activity() {
                 return
             }
         }
-        Toast.makeText(this, "${channels[chIndex].name} 打不开", Toast.LENGTH_SHORT).show()
+        // 2) 本频道地址全试完 → 从跨源索引取同名频道地址补入（上限 8 条）。
+        if (crossAdded < LiveCatalog.CROSS_LIMIT) {
+            val name = channels[chIndex].name
+            val exclude = HashSet(tried)
+            exclude.addAll(sources)
+            val alternates = LiveCatalog.alternatesFor(name, exclude)
+            if (alternates.isNotEmpty()) {
+                val room = LiveCatalog.CROSS_LIMIT - crossAdded
+                var added = 0
+                val start = sources.size
+                for (u in alternates) {
+                    if (added >= room) break
+                    sources += u
+                    added++
+                }
+                crossAdded += added
+                Toast.makeText(this, "正在从其他开源源查找「$name」…", Toast.LENGTH_SHORT).show()
+                playSource(start)
+                return
+            }
+        }
+        // 3) 跨源也无可用地址。
+        Toast.makeText(this, "${channels[chIndex].name} 所有开源源均不可用（$reason）", Toast.LENGTH_SHORT).show()
     }
 
     private fun manualNextSource() {
@@ -411,7 +431,6 @@ class LiveActivity : Activity() {
             Toast.makeText(this, "该频道只有一路源", Toast.LENGTH_SHORT).show()
             return
         }
-        failStreak = 0
         tried.clear()
         playSource((srcIndex + 1) % sources.size)
     }

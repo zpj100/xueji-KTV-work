@@ -1,0 +1,17 @@
+{
+  "comment": "学记KTV 直播源在线清单。后期源失效只需更新本文件并推送到仓库，App 进入直播页时自动拉取覆盖内置源，无需发版。字段 id 唯一、name 展示名、url 为 m3u/m3u8 地址。",
+  "updated": "2026-12-19",
+  "sources": [
+    { "id": "live-snap", "name": "预过滤快照·即开", "url": "asset://live/live_filtered.m3u" },
+    { "id": "live-vbsky", "name": "开源·vbskycn(329)", "url": "https://live.zbds.top/tv/iptv4.m3u" },
+    { "id": "live-vbsky-gh", "name": "开源·vbskycn镜像(277)", "url": "https://gh-proxy.com/https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u" },
+    { "id": "live-iptvorg-cn", "name": "开源·iptv-org中国(164)", "url": "https://iptv-org.github.io/iptv/countries/cn.m3u" },
+    { "id": "live-iptvorg-zho", "name": "中文·iptv-org(238)", "url": "https://iptv-org.github.io/iptv/languages/zho.m3u" },
+    { "id": "live-wwb", "name": "开源·wwb521(140)", "url": "https://gh-proxy.com/https://raw.githubusercontent.com/wwb521/live/main/tv.m3u" },
+    { "id": "live-zbefine", "name": "开源·zbefine(1286)", "url": "https://gh-proxy.com/https://raw.githubusercontent.com/zbefine/iptv/main/iptv.m3u" },
+    { "id": "live-aptv", "name": "开源·aptv(122)", "url": "https://gh-proxy.com/https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u" },
+    { "id": "live-yuechan", "name": "开源·YueChan(96)", "url": "https://gh-proxy.com/https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u" },
+    { "id": "live-fanmingming", "name": "央视卫视·范明明(82)", "url": "https://gh-proxy.com/https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/ipv6.m3u" },
+    { "id": "live-gather", "name": "国内综合·YanG(123)", "url": "https://gh-proxy.com/https://raw.githubusercontent.com/YanG-1989/m3u/main/Gather.m3u" }
+  ]
+}
